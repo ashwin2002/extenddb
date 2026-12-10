@@ -12,7 +12,9 @@ use extenddb_core::expression::{
     tokenize_for, tokenize_with_limit, validate_condition_operands, validate_no_reserved_words,
 };
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
+use extenddb_core::types::{
+    AttributeValue, ConditionalOperator, ExpectedAttributeValue, TableKeyInfo,
+};
 
 use crate::expected::desugar_expected;
 
@@ -285,6 +287,37 @@ pub fn prefix_expression_error(err: DynamoDbError, kind: ExpressionKind) -> Dyna
     }
 }
 
+/// Refuse a request one of whose expressions dereferences a key attribute of
+/// the table or of one of its secondary indexes (`pk.y`, `c[0]`): key
+/// attributes are scalars. Amazon `DynamoDB` checks all of a request's paths
+/// together once the table is known, after each expression's own checks and
+/// before anything is read or evaluated; the message names no expression.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first such key attribute (table keys
+/// first, hash before range, then index keys).
+pub fn reject_paths_into_keys<'a>(
+    key_info: &TableKeyInfo,
+    paths: impl IntoIterator<Item = &'a [PathElement]>,
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    match extenddb_core::expression::KeyAttributes::of(key_info).scalar_fault(paths, maps) {
+        Some(m) => Err(DynamoDbError::ValidationException(m)),
+        None => Ok(()),
+    }
+}
+
+/// The paths of a condition, for [`reject_paths_into_keys`].
+#[must_use]
+pub fn condition_paths(condition: Option<&Expr>) -> Vec<&[PathElement]> {
+    let mut paths = Vec::new();
+    if let Some(c) = condition {
+        extenddb_core::expression::expr_paths(c, &mut paths);
+    }
+    paths
+}
+
 /// Whether a refusal already starts the way the service words it, so the kind
 /// prefix is not added again (`Invalid KeyConditionExpression: …`,
 /// `1 validation error detected: …`). The `attribute_type` refusal also starts
@@ -306,15 +339,24 @@ mod tests {
             (ExpressionKind::Filter, "Invalid FilterExpression: "),
             (ExpressionKind::Condition, "Invalid ConditionExpression: "),
         ] {
-            let out = prefix_expression_error(DynamoDbError::ValidationException(refusal.to_owned()), kind);
+            let out = prefix_expression_error(
+                DynamoDbError::ValidationException(refusal.to_owned()),
+                kind,
+            );
             assert!(
                 matches!(&out, DynamoDbError::ValidationException(m) if *m == format!("{head}{refusal}")),
                 "{out:?}"
             );
         }
         let own = "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: size";
-        let out = prefix_expression_error(DynamoDbError::ValidationException(own.to_owned()), ExpressionKind::Filter);
-        assert!(matches!(&out, DynamoDbError::ValidationException(m) if m == own), "{out:?}");
+        let out = prefix_expression_error(
+            DynamoDbError::ValidationException(own.to_owned()),
+            ExpressionKind::Filter,
+        );
+        assert!(
+            matches!(&out, DynamoDbError::ValidationException(m) if m == own),
+            "{out:?}"
+        );
     }
 
     const CONDITION_REDUNDANT: &str =

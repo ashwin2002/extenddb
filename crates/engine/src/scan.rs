@@ -454,6 +454,14 @@ pub async fn handle_scan(
         })?;
     }
 
+    // A filter or projection path into a key attribute of the table or of any
+    // of its indexes.
+    {
+        let mut paths = crate::expression_helpers::condition_paths(filter.as_ref());
+        paths.extend(projection.iter().flatten().map(Vec::as_slice));
+        crate::expression_helpers::reject_paths_into_keys(&key_info, paths, &combined_maps)?;
+    }
+
     // Determine which key schema to use for LastEvaluatedKey extraction.
     // For index scans the LEK carries the index key and the base table key,
     // and the same shape addresses each chunk read from storage.
